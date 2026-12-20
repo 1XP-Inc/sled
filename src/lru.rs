@@ -207,6 +207,7 @@ impl CacheAccess {
 
 /// A simple LRU cache.
 pub struct Lru {
+    max_queued_size: u64,
     shards: Vec<(AccessQueue, FastLock<Shard>)>,
 }
 
@@ -227,7 +228,10 @@ impl Lru {
             (AccessQueue::default(), FastLock::new(Shard::new(shard_capacity)))
         });
 
-        Self { shards }
+        Self {
+            max_queued_size: shard_capacity / MAX_QUEUE_ITEMS as u64,
+            shards,
+        }
     }
 
     /// Called when an item is accessed. Returns a Vec of items to be
@@ -249,6 +253,19 @@ impl Lru {
         let shards = self.shards.len() as u64;
         let (shard_idx, item_pos) = (id % shards, id / shards);
         let (stack, shard_mu) = &self.shards[safe_usize(shard_idx)];
+
+        // A batch per shard can retain thousands of large pages before
+        // the LRU sees them. Account large accesses immediately when the
+        // shard is available, retaining the nonblocking path on contention.
+        if item_size > self.max_queued_size {
+            if let Some(mut shard) = shard_mu.try_lock() {
+                return shard
+                    .accessed(safe_usize(item_pos), item_size)
+                    .into_iter()
+                    .map(|pos| (pos * shards) + shard_idx)
+                    .collect();
+            }
+        }
 
         let filled = stack.push(CacheAccess::new(item_pos, item_size));
 
@@ -359,4 +376,14 @@ fn lru_smoke_test() {
         let guard = pin();
         lru.accessed(i, 16, &guard);
     }
+}
+
+#[test]
+fn large_pages_do_not_wait_for_a_full_batch() {
+    let lru = Lru::new(1024 * N_SHARDS as u64);
+    let guard = crate::pin();
+    let stride = N_SHARDS as u64;
+    assert!(lru.accessed(0, 768, &guard).is_empty());
+    assert_eq!(lru.accessed(stride, 768, &guard), vec![0]);
+    assert_eq!(lru.accessed(2 * stride, 768, &guard), vec![stride]);
 }

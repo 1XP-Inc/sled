@@ -489,6 +489,18 @@ impl Page {
         self.cache_infos.iter().map(|ci| ci.log_size).sum()
     }
 
+    // A blob reservation only accounts for its pointer in the log. The
+    // LRU must budget the materialized node, including any applied links.
+    fn cache_size(&self) -> u64 {
+        let logged = self.log_size();
+        if self.cache_infos.iter().any(|ci| ci.pointer.is_blob()) {
+            if let Some(Update::Node(node)) = self.update.as_deref() {
+                return logged.max(node.rss());
+            }
+        }
+        logged
+    }
+
     fn ts(&self) -> u64 {
         self.cache_infos.last().map_or(0, |ci| ci.ts)
     }
@@ -1110,7 +1122,7 @@ impl PageCache {
 
                     // possibly evict an item now that our cache has grown
                     let total_page_size =
-                        unsafe { new_shared.deref().log_size() };
+                        unsafe { new_shared.deref().cache_size() };
                     let to_evict =
                         self.lru.accessed(pid, total_page_size, guard);
                     trace!(
@@ -1306,7 +1318,7 @@ impl PageCache {
 
                     // possibly evict an item now that our cache has grown
                     let total_page_size =
-                        unsafe { new_shared.deref().log_size() };
+                        unsafe { new_shared.deref().cache_size() };
                     let to_evict =
                         self.lru.accessed(pid, total_page_size, guard);
                     trace!(
@@ -1543,7 +1555,7 @@ impl PageCache {
 
                     // possibly evict an item now that our cache has grown
                     let total_page_size =
-                        unsafe { new_shared.deref().log_size() };
+                        unsafe { new_shared.deref().cache_size() };
                     let to_evict =
                         self.lru.accessed(pid, total_page_size, guard);
                     trace!(
@@ -1684,7 +1696,7 @@ impl PageCache {
 
             if page_view.update.is_some() {
                 // possibly evict an item now that our cache has grown
-                let total_page_size = page_view.log_size();
+                let total_page_size = page_view.cache_size();
                 let to_evict = self.lru.accessed(pid, total_page_size, guard);
                 trace!(
                     "accessed pid {} -> paging out pids {:?}",
@@ -1759,7 +1771,7 @@ impl PageCache {
             }
 
             // possibly evict an item now that our cache has grown
-            let total_page_size = unsafe { new_shared.deref().log_size() };
+            let total_page_size = unsafe { new_shared.deref().cache_size() };
             let to_evict = self.lru.accessed(pid, total_page_size, guard);
             trace!("accessed pid {} -> paging out pids {:?}", pid, to_evict);
             if !to_evict.is_empty() {
@@ -2184,4 +2196,23 @@ impl PageCache {
             pt: page_states,
         }
     }
+}
+
+#[test]
+fn blob_cache_charge_includes_resident_values() {
+    let mut node = Node::default();
+    node.set_leaf(IVec::from(&b"k"[..]), IVec::from(vec![7u8; 256 * 1024]));
+    let mut page = Page {
+        update: Some(Box::new(Update::Node(node))),
+        cache_infos: vec![CacheInfo {
+            ts: 1,
+            lsn: 0,
+            pointer: DiskPtr::new_blob(0, 0),
+            log_size: 24,
+        }],
+    };
+    assert_eq!(page.log_size(), 24);
+    assert!(page.cache_size() >= 256 * 1024);
+    page.cache_infos[0].pointer = DiskPtr::new_inline(0);
+    assert_eq!(page.cache_size(), page.log_size());
 }
